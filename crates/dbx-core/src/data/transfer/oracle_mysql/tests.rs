@@ -66,7 +66,7 @@ fn temporal_defaults_and_incompatible_definitions() {
     }
 }
 
-fn validate_schema(columns: &[db::ColumnInfo]) -> Result<(), String> {
+fn validate_schema(columns: &[db::ColumnInfo]) -> Result<u64, String> {
     validate_schema_with_defaults(columns, &HashMap::new())
 }
 
@@ -156,6 +156,39 @@ fn oracle_checks_resolve_columns_without_copying_sql() {
     let mut disabled = check("CODE IN ('01')");
     disabled.enabled = Some(false);
     assert_eq!(check_definition(&disabled, &cols, lower).unwrap(), None);
+}
+
+fn wide(count: usize, kind: &str) -> Vec<db::ColumnInfo> {
+    (0..count).map(|i| column(&format!("C{i}"), kind, None)).collect()
+}
+
+#[test]
+fn width_checks_use_mapped_types() {
+    assert!(check_width(validate_schema(&wide(17, "VARCHAR2(4000 CHAR)")).unwrap(), 1).unwrap_err().contains("65535"));
+    assert!(validate_schema(&wide(40, "NVARCHAR2(2000)")).is_ok());
+    assert!(validate_schema(&wide(2, "VARCHAR2(4000 BYTE)")).is_ok());
+}
+
+#[test]
+fn widen_only_unprotected_long_varchars() {
+    let mut ordinary = wide(100, "VARCHAR2(160)");
+    fit_varchars(&mut ordinary, 16000, 4, &HashSet::new()).unwrap();
+    assert!(ordinary.iter().all(|c| c.data_type == "VARCHAR2(160)"));
+    let mut short = wide(100, "VARCHAR2(200)");
+    fit_varchars(&mut short, 20000, 4, &HashSet::new()).unwrap();
+    assert!(short.iter().any(|c| c.data_type == "TEXT"));
+    let mut cols = wide(5, "VARCHAR2(4000 BYTE)");
+    cols[0].is_primary_key = true;
+    cols[1].is_unique = true;
+    cols[2].column_default = Some("'fixed'".into());
+    let protected = HashSet::from(["C3".to_owned()]);
+    let chars = validate_schema(&cols).unwrap();
+    fit_varchars(&mut cols, chars, 4, &protected).unwrap();
+    assert!(cols[..4].iter().all(|c| c.data_type == "VARCHAR2(4000 BYTE)"));
+    assert_eq!(cols[4].data_type, "TEXT");
+    cols[4].data_type = "VARCHAR2(4000)".into();
+    cols[4].is_unique = true;
+    assert!(fit_varchars(&mut cols, chars, 4, &protected).is_err());
 }
 
 // Only session-local temporary tables in a disposable utf8mb4 MySQL 8 database.
@@ -280,4 +313,16 @@ async fn mysql_round_trip() {
         let err = conn.query_drop(format!("INSERT INTO dbx_checks VALUES {values}")).await.unwrap_err();
         assert!(matches!(&err, mysql_async::Error::Server(e) if e.code == 3819 && e.message.contains(name)), "{err}");
     }
+    let mut adjusted = wide(5, "VARCHAR2(4000 CHAR)");
+    fit_varchars(&mut adjusted, 20000, 4, &HashSet::new()).unwrap();
+    conn.query_drop(ddl(&adjusted, "dbx_adjusted")).await.unwrap();
+    let width = conn.query_first::<u64, _>(CHARSET_WIDTH_SQL).await.unwrap().unwrap();
+    assert_eq!(width, 4);
+    assert!(check_width(validate_schema(&wide(5, "VARCHAR2(4000 CHAR)")).unwrap(), width).is_err());
+    for (n, kind, reason) in [(5, "VARCHAR2(4000 CHAR)", "65535-byte"), (400, "CHAR(30)", "inline record")] {
+        let sql = ddl(&wide(n, kind), "dbx_wide");
+        let error = create_error(conn.query_drop(sql).await.unwrap_err().to_string());
+        assert!(error.contains(reason), "{error}");
+    }
+    conn.query_drop(ddl(&wide(40, "NVARCHAR2(2000)"), "dbx_text")).await.unwrap();
 }
