@@ -33,6 +33,7 @@ pub(super) fn mapped_type(raw: &str) -> Result<Option<String>, String> {
             }
         }
         "DATE" => "DATETIME".into(),
+        "BLOB" => "LONGBLOB".into(),
         _ if kind.starts_with("TIMESTAMP") => {
             let fsp = match kind["TIMESTAMP".len()..].trim() {
                 "" => 6,
@@ -254,6 +255,7 @@ pub(super) struct Projection {
     pub sql: String,
     dates: Vec<(usize, String)>,
     numbers: Vec<(usize, String, String, NumberTarget)>,
+    blobs: Vec<(usize, String, usize)>,
 }
 
 pub(super) fn projection(
@@ -264,6 +266,7 @@ pub(super) fn projection(
     let mut expressions = Vec::new();
     let mut dates = Vec::new();
     let mut numbers = Vec::new();
+    let mut blobs = Vec::new();
     for (index, (column, name)) in columns.iter().zip(names).enumerate() {
         let quoted = quote_identifier(&column.name, &DatabaseType::Oracle);
         let Some(mapped) = mapped_type(&column.data_type)? else {
@@ -276,7 +279,17 @@ pub(super) fn projection(
             .ok_or_else(|| format!("Missing MySQL column '{name}'"))?
             .data_type
             .to_ascii_uppercase();
-        if mapped.starts_with("DECIMAL") {
+        if mapped == "LONGBLOB" {
+            let limit = match target.as_str() {
+                "TINYBLOB" => 255,
+                "BLOB" => 65535,
+                "MEDIUMBLOB" => 16777215,
+                "LONGBLOB" => u32::MAX as usize,
+                _ => return Err(format!("Oracle BLOB '{name}' requires a binary large object target")),
+            };
+            blobs.push((index, name.clone(), limit));
+            expressions.push(quoted);
+        } else if mapped.starts_with("DECIMAL") {
             let domain = NumberTarget::parse(&target)
                 .ok_or_else(|| format!("Unsupported exact Oracle NUMBER destination for '{name}': {target}"))?;
             numbers.push((index, name.clone(), target, domain));
@@ -295,12 +308,28 @@ pub(super) fn projection(
             expressions.push(format!("TO_CHAR({quoted}, 'YYYY-MM-DD HH24:MI:SS{fraction} AD', 'NLS_CALENDAR=GREGORIAN NLS_DATE_LANGUAGE=American') AS {quoted}"));
         }
     }
-    Ok(Projection { sql: expressions.join(", "), dates, numbers })
+    Ok(Projection { sql: expressions.join(", "), dates, numbers, blobs })
 }
 
 impl Projection {
     pub(super) fn normalize(&self, rows: &mut [Vec<Value>], offset: u64) -> Result<(), String> {
         for (row_index, row) in rows.iter_mut().enumerate() {
+            for (index, name, limit) in &self.blobs {
+                let value = row.get(*index);
+                if value.is_some_and(Value::is_null) {
+                    continue;
+                }
+                let hex =
+                    value.and_then(Value::as_str).and_then(|s| s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")));
+                if !hex.is_some_and(|s| {
+                    s.len() % 2 == 0 && s.len() / 2 <= *limit && s.bytes().all(|b| b.is_ascii_hexdigit())
+                }) {
+                    return Err(format!(
+                        "Row {}, column '{name}': invalid or oversized Oracle BLOB",
+                        offset + row_index as u64 + 1
+                    ));
+                }
+            }
             for (index, name) in &self.dates {
                 let error = || {
                     format!("Row {}, column '{name}': date outside MySQL DATETIME range", offset + row_index as u64 + 1)
