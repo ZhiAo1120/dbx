@@ -186,10 +186,18 @@ fn date_default(mut format: &str, months: &[&str]) -> Result<(String, usize), St
 
 #[derive(Default)]
 pub(super) struct Plan {
+    pub constraints: Vec<String>,
     pub defaults: HashMap<String, String>,
 }
 
-pub(super) async fn plan(state: &AppState, source_pool: &str, columns: &[db::ColumnInfo]) -> Result<Plan, String> {
+pub(super) async fn plan(
+    state: &AppState,
+    request: &TransferRequest,
+    source_pool: &str,
+    table: &str,
+    columns: &mut [db::ColumnInfo],
+    foreign_keys: &[db::ForeignKeyInfo],
+) -> Result<Plan, String> {
     let mut defaults = HashMap::new();
     let mut date = None;
     for c in columns.iter() {
@@ -208,9 +216,80 @@ pub(super) async fn plan(state: &AppState, source_pool: &str, columns: &[db::Col
             defaults.insert(c.name.clone(), clause.clone());
         }
     }
+    let PoolKind::Agent(client) = ensure_transfer_statement_pool(state, source_pool).await? else {
+        return Err("Oracle constraint and index metadata unavailable".into());
+    };
+    let indexes: Vec<db::IndexInfo> =
+        client.lock().await.list_indexes(&request.source_database, &request.source_schema, table, None).await?;
+    let (definitions, _) = index_definitions(request, columns, &indexes, foreign_keys)?;
     validate_schema_with_defaults(columns, &defaults)?;
-    Ok(Plan { defaults })
+    Ok(Plan { constraints: definitions, defaults })
 }
+pub(super) fn index_definitions(
+    request: &TransferRequest,
+    columns: &mut [db::ColumnInfo],
+    indexes: &[db::IndexInfo],
+    foreign_keys: &[db::ForeignKeyInfo],
+) -> Result<(Vec<String>, HashSet<String>), String> {
+    let mut protected: HashSet<_> = foreign_keys.iter().map(|fk| request.target_column_name(&fk.column)).collect();
+    let mut definitions = Vec::new();
+    for index in indexes {
+        if index.columns.is_empty()
+            || index.filter.is_some()
+            || index.index_type.as_deref().is_some_and(|k| !matches!(k, "NORMAL" | "FUNCTION-BASED NORMAL"))
+        {
+            return Err(format!("Unsupported Oracle index '{}'", index.name));
+        }
+        let mut parts = Vec::new();
+        for (i, key) in index.columns.iter().enumerate() {
+            // A descending simple Oracle key is exposed as the expression
+            // "COLUMN". Only accept identifiers resolved against real columns.
+            let name = if index.key_is_expression.get(i) == Some(&true) {
+                key.trim()
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .ok_or_else(|| format!("Unsupported Oracle index expression in '{}'", index.name))?
+                    .replace("\"\"", "\"")
+            } else {
+                key.clone()
+            };
+            let name = request.target_column_name(&name);
+            if !columns.iter().any(|c| c.name == name) {
+                return Err(format!("Unknown column in Oracle index '{}'", index.name));
+            }
+            protected.insert(name.clone());
+            let mut part = quote_identifier(&name, &DatabaseType::Mysql);
+            if index.key_directions.get(i).is_some_and(|d| d.eq_ignore_ascii_case("DESC")) {
+                part.push_str(" DESC");
+            }
+            parts.push(part);
+        }
+        if index.is_primary {
+            definitions.push(format!("PRIMARY KEY ({})", parts.join(", ")));
+        } else {
+            let unique = if index.is_unique { "UNIQUE " } else { "" };
+            let visibility = if index.visibility.as_deref() == Some("INVISIBLE") { " INVISIBLE" } else { "" };
+            definitions.push(format!(
+                "{unique}KEY {} ({}){visibility}",
+                quote_identifier(&index.name, &DatabaseType::Mysql),
+                parts.join(", ")
+            ));
+        }
+    }
+    for c in columns {
+        if c.is_primary_key || c.is_unique || protected.contains(&c.name) {
+            if c.data_type.to_ascii_uppercase().starts_with("NVARCHAR2(") {
+                c.data_type = format!("VARCHAR({})", length(&c.data_type));
+            }
+            if mysql_type_needs_key_prefix(&map_column_type(&c.data_type, &DatabaseType::Oracle, &DatabaseType::Mysql))
+            {
+                return Err(format!("Cannot preserve the full Oracle key on '{}'", c.name));
+            }
+        }
+    }
+    Ok((definitions, protected))
+}
+
 #[derive(Debug)]
 enum NumberTarget {
     Decimal(u8, u8, bool),
