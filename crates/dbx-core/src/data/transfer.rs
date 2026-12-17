@@ -13909,11 +13909,17 @@ async fn create_transfer_target_table(
         )
         .await?
     } else {
-        transfer_create_table_created(
+        let result =
             execute_transfer_create_table_ddl_on_pool(state, target_pool_key, &ddl, target_db_type, reused_source_ddl)
-                .await,
-            "Failed to create table",
-        )?
+                .await;
+        let result = result.map_err(|error| {
+            if oracle_mysql::is_pair(source_db_type, target_db_type) {
+                oracle_mysql::create_error(error)
+            } else {
+                error
+            }
+        });
+        transfer_create_table_created(result, "Failed to create table")?
     };
     if target_table_created {
         pending_fk_alters.extend(deferred_fk_alters.into_iter().map(|statement| (target_table.to_string(), statement)));

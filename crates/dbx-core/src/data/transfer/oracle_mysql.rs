@@ -95,7 +95,11 @@ pub(super) fn default_clause(column: &db::ColumnInfo, target: &str) -> Result<Op
     Ok(Some(format!("DEFAULT {value}")))
 }
 
-fn validate_schema_with_defaults(columns: &[db::ColumnInfo], defaults: &HashMap<String, String>) -> Result<(), String> {
+fn validate_schema_with_defaults(
+    columns: &[db::ColumnInfo],
+    defaults: &HashMap<String, String>,
+) -> Result<u64, String> {
+    let mut characters = 0u64;
     for c in columns {
         let target = mapped_type(&c.data_type)
             .map_err(|e| format!("Column '{}': {e}", c.name))?
@@ -103,9 +107,39 @@ fn validate_schema_with_defaults(columns: &[db::ColumnInfo], defaults: &HashMap<
         if !defaults.contains_key(&c.name) {
             default_clause(c, &target)?;
         }
+        // The target schema chooses the charset. Count only a provable lower
+        // bound, excluding TEXT and any unknown storage overhead.
+        if let Some(n) = target
+            .strip_prefix("VARCHAR(")
+            .or_else(|| target.strip_prefix("CHAR("))
+            .and_then(|v| v.strip_suffix(')'))
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            characters += u64::from(n);
+        }
+    }
+
+    Ok(characters)
+}
+
+const CHARSET_WIDTH_SQL: &str = "SELECT cs.MAXLEN FROM information_schema.SCHEMATA s \
+    JOIN information_schema.CHARACTER_SETS cs ON cs.CHARACTER_SET_NAME = s.DEFAULT_CHARACTER_SET_NAME \
+    WHERE s.SCHEMA_NAME = DATABASE()";
+
+async fn target_charset_width(state: &AppState, request: &TransferRequest) -> Option<u64> {
+    let pool = ensure_transfer_pool(state, &request.target_connection_id, &request.target_database, None).await.ok()?;
+    let result = execute_read_on_pool(state, &pool, CHARSET_WIDTH_SQL).await.ok()?;
+    json_scalar_to_string(result.rows.first()?.first()?)?.parse().ok()
+}
+
+fn check_width(characters: u64, charset_width: u64) -> Result<(), String> {
+    let minimum_bytes = characters * charset_width;
+    if minimum_bytes > 65535 {
+        return Err(format!("MySQL CHAR/VARCHAR columns require at least {minimum_bytes} bytes, exceeding the 65535-byte row limit. Review lengths, indexes and defaults before selecting TEXT."));
     }
     Ok(())
 }
+
 fn length(kind: &str) -> u64 {
     kind.split_once('(').and_then(|(_, args)| args.split([')', ' ']).next()?.parse().ok()).unwrap_or(0)
 }
@@ -227,15 +261,22 @@ pub(super) async fn plan(
             client.list_constraints(database, schema, table, None).await?,
         )
     };
-    let (mut definitions, _) = index_definitions(request, columns, &indexes, foreign_keys)?;
+    let (mut definitions, protected) = index_definitions(request, columns, &indexes, foreign_keys)?;
     for constraint in &constraints {
         if let Some(check) = check_definition(constraint, columns, request.target_column_name_case)? {
             definitions.push(check);
         }
     }
-    validate_schema_with_defaults(columns, &defaults)?;
+    let chars = validate_schema_with_defaults(columns, &defaults)?;
+    // MySQL character sets use at most four bytes per character.
+    if chars > 65535 / 4 {
+        let width =
+            target_charset_width(state, request).await.ok_or("Cannot determine MySQL database character width")?;
+        fit_varchars(columns, chars, width, &protected)?;
+    }
     Ok(Plan { constraints: definitions, defaults })
 }
+
 // Oracle reports named NOT NULL constraints alongside business checks. Only
 // render verified column references and literals, never the source SQL text.
 fn check_definition(
@@ -378,6 +419,49 @@ pub(super) fn index_definitions(
         }
     }
     Ok((definitions, protected))
+}
+
+fn fit_varchars(
+    columns: &mut [db::ColumnInfo],
+    mut chars: u64,
+    width: u64,
+    protected: &HashSet<String>,
+) -> Result<(), String> {
+    // Only change a column if its declared payload alone proves the row
+    // cannot fit. The server decides cases dependent on record overhead.
+    let mut candidates: Vec<_> = columns
+        .iter_mut()
+        .filter(|c| {
+            !c.is_primary_key
+                && !c.is_unique
+                && !protected.contains(&c.name)
+                && c.column_default.is_none()
+                && c.data_type.to_ascii_uppercase().starts_with("VARCHAR2(")
+                && length(&c.data_type) * width <= 65535
+        })
+        .collect();
+    candidates.sort_by_key(|c| std::cmp::Reverse(length(&c.data_type)));
+    for c in candidates {
+        if chars * width <= 65535 {
+            break;
+        }
+        chars -= length(&c.data_type);
+        c.data_type = "TEXT".into();
+    }
+    check_width(chars, width)
+}
+
+pub(super) fn create_error(error: String) -> String {
+    if !error.contains("Row size too large") {
+        return error;
+    }
+    if error.contains("65535") {
+        format!("MySQL 65535-byte row limit exceeded. Check target charset and VARCHAR widths. {error}")
+    } else if error.contains("stored inline") {
+        format!("InnoDB inline record limit exceeded. Check page size, row format and inline fields. {error}")
+    } else {
+        error
+    }
 }
 
 #[derive(Debug)]
