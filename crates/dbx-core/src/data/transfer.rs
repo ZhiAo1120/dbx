@@ -9682,10 +9682,6 @@ fn should_prepare_fresh_agent_transfer_session(db_type: Option<DatabaseType>, er
     )
 }
 
-fn should_reconnect_missing_xugu_transfer_metadata_pool(db_type: Option<DatabaseType>, pool_missing: bool) -> bool {
-    pool_missing && db_type == Some(DatabaseType::Xugu)
-}
-
 /// Whether a discarded transfer pool has to be replaced before the next statement runs.
 ///
 /// Every error that reaches the `Discard` arm tears the pool down: the failed statement
@@ -10094,21 +10090,12 @@ pub async fn get_columns_for_transfer(
     table: &str,
     catalog: Option<&str>,
 ) -> Result<Vec<db::ColumnInfo>, String> {
-    let mut pool_handle = state.pool_handle(pool_key).await;
-    if pool_handle.is_none() {
-        let db_type = get_db_type(state, connection_id).await.ok();
-        if should_reconnect_missing_xugu_transfer_metadata_pool(db_type, true) {
-            // A timed-out Xugu Agent operation can invalidate its session and, when
-            // the shared Agent runtime is replaced, detach sibling source/target
-            // sessions too. Recreate only the missing Xugu transfer pool before
-            // asking the Agent for the next table's columns.
-            ensure_transfer_statement_pool(state, pool_key).await?;
-            pool_handle = state.pool_handle(pool_key).await;
-        }
-    }
+    // Column discovery has not issued a statement yet. Use the same session-aware
+    // checkout as other transfer reads, without replaying the preceding CREATE.
+    let pool = ensure_transfer_statement_pool(state, pool_key).await?;
 
     #[cfg(feature = "duckdb-sidecar")]
-    if let Some(PoolKind::DuckDbWorker(client)) = pool_handle.as_ref() {
+    if let PoolKind::DuckDbWorker(client) = &pool {
         let client = client.clone();
         let database = database.to_string();
         let schema = schema.to_string();
@@ -10116,32 +10103,32 @@ pub async fn get_columns_for_transfer(
         return client.list_columns(database, schema, table).await;
     }
 
-    if let Some(PoolKind::ClickHouse(client)) = pool_handle.as_ref() {
+    if let PoolKind::ClickHouse(client) = &pool {
         let client = client.clone();
         let database = database.to_string();
         let table = table.to_string();
         return db::clickhouse_driver::get_columns(&client, &database, &table).await;
     }
-    if let Some(PoolKind::SqlServer(client)) = pool_handle.as_ref() {
+    if let PoolKind::SqlServer(client) = &pool {
         let client = client.clone();
         let schema = schema.to_string();
         let table = table.to_string();
         let mut client = client.lock().await;
         return db::sqlserver::get_columns(&mut client, &schema, &table).await;
     }
-    if let Some(PoolKind::InfluxDb(client)) = pool_handle.as_ref() {
+    if let PoolKind::InfluxDb(client) = &pool {
         let client = client.clone();
         let database = database.to_string();
         let table = table.to_string();
         return db::influxdb_driver::get_columns(&client, &database, &table).await;
     }
-    if let Some(PoolKind::InfluxDb3(client)) = pool_handle.as_ref() {
+    if let PoolKind::InfluxDb3(client) = &pool {
         let client = client.clone();
         let database = database.to_string();
         let table = table.to_string();
         return db::influxdb3_driver::get_columns(&client, &database, &table).await;
     }
-    if let Some(PoolKind::Agent(client)) = pool_handle.as_ref() {
+    if let PoolKind::Agent(client) = &pool {
         let client = client.clone();
         let database = database.to_string();
         let schema = schema.to_string();
@@ -10149,7 +10136,7 @@ pub async fn get_columns_for_transfer(
         let mut client = client.lock().await;
         return client.get_columns(&database, &schema, &table, None).await;
     }
-    if let Some(PoolKind::ExternalDriver { config, session, .. }) = pool_handle.as_ref() {
+    if let PoolKind::ExternalDriver { config, session, .. } = &pool {
         let config = config.clone();
         let session = session.clone();
         let database = database.to_string();
@@ -10168,10 +10155,9 @@ pub async fn get_columns_for_transfer(
             )
             .await;
     }
-    let pool = pool_handle.as_ref().ok_or("Pool not found")?;
     let schema = schema.to_string();
     let table = table.to_string();
-    match pool {
+    match &pool {
         PoolKind::Mysql(p, _) => {
             let p = p.clone();
             let catalog = normalize_external_catalog_name(catalog).map(str::to_string);
@@ -25872,13 +25858,25 @@ SELECT 1 FROM dual"#
         ));
     }
 
-    #[test]
-    fn transfer_metadata_pool_recovery_is_scoped_to_missing_xugu_pools() {
-        assert!(should_reconnect_missing_xugu_transfer_metadata_pool(Some(DatabaseType::Xugu), true));
-        assert!(!should_reconnect_missing_xugu_transfer_metadata_pool(Some(DatabaseType::Xugu), false));
-        assert!(!should_reconnect_missing_xugu_transfer_metadata_pool(Some(DatabaseType::Postgres), true));
-        assert!(!should_reconnect_missing_xugu_transfer_metadata_pool(Some(DatabaseType::Oracle), true));
-        assert!(!should_reconnect_missing_xugu_transfer_metadata_pool(None, true));
+    #[tokio::test]
+    async fn transfer_metadata_reopens_a_detached_pool_before_reading_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::persistence::test_storage::open(&dir.path().join("storage.db")).await.unwrap();
+        let state = AppState::new_with_plugin_dir(storage, dir.path().join("plugins"));
+        let path = dir.path().join("source.db");
+        let db = crate::db::sqlite::connect_path_create_if_missing(path.to_str().unwrap()).await.unwrap();
+        crate::db::sqlite::execute_query(&db, "CREATE TABLE items (id INTEGER)").await.unwrap();
+        let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id":"source","name":"source","db_type":"sqlite","host":path,"port":0,
+            "username":"","password":"","database":null,"one_time":false,"save_password":false,"read_only":false
+        }))
+        .unwrap();
+        state.configs.write().await.insert("source".into(), config);
+        let key = ensure_transfer_pool(&state, "source", "main", None).await.unwrap();
+        state.remove_pool_by_key(&key).await;
+        assert!(state.pool_handle(&key).await.is_none());
+        let columns = get_columns_for_transfer(&state, &key, "source", "main", "main", "items", None).await.unwrap();
+        assert_eq!(columns[0].name, "id");
     }
 
     #[test]
