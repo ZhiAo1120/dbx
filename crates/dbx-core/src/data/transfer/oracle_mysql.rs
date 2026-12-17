@@ -32,16 +32,183 @@ pub(super) fn mapped_type(raw: &str) -> Result<Option<String>, String> {
                 format!("DECIMAL({p})")
             }
         }
+        "DATE" => "DATETIME".into(),
+        _ if kind.starts_with("TIMESTAMP") => {
+            let fsp = match kind["TIMESTAMP".len()..].trim() {
+                "" => 6,
+                args => args
+                    .strip_prefix('(')
+                    .and_then(|v| v.strip_suffix(')'))
+                    .and_then(|v| v.trim().parse::<u8>().ok())
+                    .filter(|n| *n <= 6)
+                    .ok_or_else(|| {
+                        format!("MySQL DATETIME requires Oracle TIMESTAMP(0..6) without time zone, got {raw}")
+                    })?,
+            };
+            format!("DATETIME({fsp})")
+        }
         _ => return Ok(None),
     };
     Ok(Some(mapped))
 }
 
-pub(super) fn validate_schema(columns: &[db::ColumnInfo]) -> Result<(), String> {
+pub(super) fn default_clause(column: &db::ColumnInfo, target: &str) -> Result<Option<String>, String> {
+    let Some(raw) = column.column_default.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None) };
+    let unsupported = || format!("Oracle default on '{}' cannot be preserved as MySQL {target}", column.name);
+    if raw.eq_ignore_ascii_case("NULL") || raw == "''" {
+        if !column.is_nullable || column.is_primary_key {
+            return Err(format!("Oracle NULL or empty default conflicts with NOT NULL on '{}'", column.name));
+        }
+        return Ok(Some("DEFAULT NULL".into()));
+    }
+    static STRING: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^'([^'\\\x00]|'')*'$").unwrap());
+    let upper = raw.to_ascii_uppercase();
+    let value = match target.split('(').next().unwrap() {
+        "DATETIME" => {
+            let fsp = target.strip_prefix("DATETIME").unwrap();
+            match upper.as_str() {
+                "SYSDATE" | "CURRENT_DATE" if fsp.is_empty() || fsp == "(0)" => "CURRENT_TIMESTAMP".into(),
+                "SYSDATE" | "CURRENT_DATE" => "(CAST(CURRENT_TIMESTAMP AS DATETIME))".into(),
+                "CURRENT_TIMESTAMP" | "LOCALTIMESTAMP" | "SYSTIMESTAMP" if fsp == "(6)" => {
+                    "CURRENT_TIMESTAMP(6)".into()
+                }
+                _ if ["CURRENT_TIMESTAMP", "LOCALTIMESTAMP"].iter().any(|name| upper == format!("{name}{fsp}")) => {
+                    format!("CURRENT_TIMESTAMP{fsp}")
+                }
+                _ => return Err(unsupported()),
+            }
+        }
+        "VARCHAR" | "CHAR" if STRING.is_match(raw) => raw.to_owned(),
+        "VARCHAR" | "CHAR" if raw.bytes().all(|b| b.is_ascii_digit()) && (raw == "0" || !raw.starts_with('0')) => {
+            format!("'{raw}'")
+        }
+        "VARCHAR" | "CHAR" if upper == "SYS_GUID()" && length(target) >= 32 => "(UPPER(REPLACE(UUID(),'-','')))".into(),
+        "TEXT" if STRING.is_match(raw) => format!("({raw})"),
+        "DECIMAL" => {
+            let (p, s) = decimal_args(target).ok_or_else(unsupported)?;
+            exact_decimal_literal(raw, p, s).ok_or_else(unsupported)?
+        }
+        _ => return Err(unsupported()),
+    };
+    Ok(Some(format!("DEFAULT {value}")))
+}
+
+fn validate_schema_with_defaults(columns: &[db::ColumnInfo], defaults: &HashMap<String, String>) -> Result<(), String> {
     for c in columns {
-        mapped_type(&c.data_type).map_err(|e| format!("Column '{}': {e}", c.name))?;
+        let target = mapped_type(&c.data_type)
+            .map_err(|e| format!("Column '{}': {e}", c.name))?
+            .unwrap_or_else(|| map_column_type(&c.data_type, &DatabaseType::Oracle, &DatabaseType::Mysql));
+        if !defaults.contains_key(&c.name) {
+            default_clause(c, &target)?;
+        }
     }
     Ok(())
+}
+fn length(kind: &str) -> u64 {
+    kind.split_once('(').and_then(|(_, args)| args.split([')', ' ']).next()?.parse().ok()).unwrap_or(0)
+}
+
+// Oracle implicitly formats DATE values assigned to character columns using
+// session NLS settings. Ask Oracle for localized labels rather than assuming
+// that the MySQL session uses the same locale.
+async fn session_date_default(state: &AppState, pool: &str) -> Result<(String, usize), String> {
+    let result = execute_read_on_pool(
+        state,
+        pool,
+        "SELECT p.value, TO_CHAR(ADD_MONTHS(DATE '2000-01-01', m.n), 'MON') \
+         FROM NLS_SESSION_PARAMETERS p CROSS JOIN (SELECT LEVEL-1 n FROM DUAL CONNECT BY LEVEL <= 12) m \
+         WHERE p.parameter='NLS_DATE_FORMAT' AND EXISTS (SELECT 1 FROM NLS_SESSION_PARAMETERS \
+         WHERE parameter='NLS_CALENDAR' AND value='GREGORIAN') ORDER BY m.n",
+    )
+    .await?;
+    let format = result
+        .rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(Value::as_str)
+        .ok_or("Cannot determine a Gregorian Oracle DATE format for the character default")?;
+    let months = result.rows.iter().filter_map(|r| r.get(1)?.as_str()).collect::<Vec<_>>();
+    date_default(format, &months)
+}
+
+fn date_default(mut format: &str, months: &[&str]) -> Result<(String, usize), String> {
+    let mut parts = Vec::new();
+    let mut pattern = String::new();
+    let mut width = 0;
+    while !format.is_empty() {
+        if let Some(rest) = format.strip_prefix("MON") {
+            if months.len() != 12 || months.iter().any(|s| s.is_empty() || s.contains(['\\', '\0'])) {
+                return Err("Incomplete or unsupported Oracle month names".into());
+            }
+            if !pattern.is_empty() {
+                parts.push(format!("DATE_FORMAT(CURRENT_TIMESTAMP,'{pattern}')"));
+                pattern.clear();
+            }
+            let labels = months.iter().map(|s| quote_string_literal(s)).collect::<Vec<_>>().join(",");
+            parts.push(format!("ELT(MONTH(CURRENT_DATE),{labels})"));
+            width += months.iter().map(|s| s.chars().count()).max().unwrap();
+            format = rest;
+        } else if let Some((token, mysql, len)) = [
+            ("YYYY", "%Y", 4),
+            ("RRRR", "%Y", 4),
+            ("HH24", "%H", 2),
+            ("MM", "%m", 2),
+            ("DD", "%d", 2),
+            ("RR", "%y", 2),
+            ("YY", "%y", 2),
+            ("MI", "%i", 2),
+            ("SS", "%s", 2),
+        ]
+        .into_iter()
+        .find(|(token, _, _)| format.get(..token.len()).is_some_and(|v| v.eq_ignore_ascii_case(token)))
+        {
+            pattern.push_str(mysql);
+            width += len;
+            format = &format[token.len()..];
+        } else if format.starts_with(['-', '/', ':', ' ', '.', ',']) {
+            pattern.push_str(&format[..1]);
+            width += 1;
+            format = &format[1..];
+        } else {
+            return Err(format!("Unsupported Oracle DATE format near {format:?}"));
+        }
+    }
+    if !pattern.is_empty() {
+        parts.push(format!("DATE_FORMAT(CURRENT_TIMESTAMP,'{pattern}')"));
+    }
+    if parts.is_empty() {
+        return Err("Empty Oracle DATE format".into());
+    }
+    Ok((format!("DEFAULT (CONCAT({}))", parts.join(",")), width))
+}
+
+#[derive(Default)]
+pub(super) struct Plan {
+    pub defaults: HashMap<String, String>,
+}
+
+pub(super) async fn plan(state: &AppState, source_pool: &str, columns: &[db::ColumnInfo]) -> Result<Plan, String> {
+    let mut defaults = HashMap::new();
+    let mut date = None;
+    for c in columns.iter() {
+        if !c.column_default.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("SYSDATE")) {
+            continue;
+        }
+        let target = map_column_type(&c.data_type, &DatabaseType::Oracle, &DatabaseType::Mysql);
+        if target.starts_with("VARCHAR(") || target.starts_with("CHAR(") {
+            let (clause, width) = match date {
+                Some(ref value) => value,
+                None => date.insert(session_date_default(state, source_pool).await?),
+            };
+            if length(&target) < *width as u64 {
+                return Err(format!("Formatted SYSDATE exceeds width of '{}'", c.name));
+            }
+            defaults.insert(c.name.clone(), clause.clone());
+        }
+    }
+    validate_schema_with_defaults(columns, &defaults)?;
+    Ok(Plan { defaults })
 }
 #[derive(Debug)]
 enum NumberTarget {
@@ -85,6 +252,7 @@ impl NumberTarget {
 
 pub(super) struct Projection {
     pub sql: String,
+    dates: Vec<(usize, String)>,
     numbers: Vec<(usize, String, String, NumberTarget)>,
 }
 
@@ -94,10 +262,11 @@ pub(super) fn projection(
     targets: &[db::ColumnInfo],
 ) -> Result<Projection, String> {
     let mut expressions = Vec::new();
+    let mut dates = Vec::new();
     let mut numbers = Vec::new();
     for (index, (column, name)) in columns.iter().zip(names).enumerate() {
         let quoted = quote_identifier(&column.name, &DatabaseType::Oracle);
-        let Some(_) = mapped_type(&column.data_type)? else {
+        let Some(mapped) = mapped_type(&column.data_type)? else {
             expressions.push(quoted);
             continue;
         };
@@ -107,17 +276,49 @@ pub(super) fn projection(
             .ok_or_else(|| format!("Missing MySQL column '{name}'"))?
             .data_type
             .to_ascii_uppercase();
-        let domain = NumberTarget::parse(&target)
-            .ok_or_else(|| format!("Unsupported exact Oracle NUMBER destination for '{name}': {target}"))?;
-        numbers.push((index, name.clone(), target, domain));
-        expressions.push(format!("TO_CHAR({quoted}, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''') AS {quoted}"));
+        if mapped.starts_with("DECIMAL") {
+            let domain = NumberTarget::parse(&target)
+                .ok_or_else(|| format!("Unsupported exact Oracle NUMBER destination for '{name}': {target}"))?;
+            numbers.push((index, name.clone(), target, domain));
+            expressions.push(format!("TO_CHAR({quoted}, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''') AS {quoted}"));
+        } else {
+            let fsp = |ty: &str| match ty {
+                "DATETIME" => Some(0),
+                _ => ty.strip_prefix("DATETIME(")?.strip_suffix(')')?.parse::<u8>().ok(),
+            };
+            let precision = fsp(&mapped).unwrap();
+            if !fsp(&target).is_some_and(|n| n >= precision) {
+                return Err(format!("Oracle column '{name}' requires {mapped}, got {target}"));
+            }
+            dates.push((index, name.clone()));
+            let fraction = if precision == 0 { String::new() } else { format!(".FF{precision}") };
+            expressions.push(format!("TO_CHAR({quoted}, 'YYYY-MM-DD HH24:MI:SS{fraction} AD', 'NLS_CALENDAR=GREGORIAN NLS_DATE_LANGUAGE=American') AS {quoted}"));
+        }
     }
-    Ok(Projection { sql: expressions.join(", "), numbers })
+    Ok(Projection { sql: expressions.join(", "), dates, numbers })
 }
 
 impl Projection {
     pub(super) fn normalize(&self, rows: &mut [Vec<Value>], offset: u64) -> Result<(), String> {
         for (row_index, row) in rows.iter_mut().enumerate() {
+            for (index, name) in &self.dates {
+                let error = || {
+                    format!("Row {}, column '{name}': date outside MySQL DATETIME range", offset + row_index as u64 + 1)
+                };
+                let cell = row.get_mut(*index).ok_or_else(error)?;
+                if cell.is_null() {
+                    continue;
+                }
+                let Value::String(text) = cell else { return Err(error()) };
+                // MySQL 8 accepts four-digit AD years 0001..0999 in full datetime
+                // literals. Preserve leading zeroes and never translate a BC date.
+                if !text.ends_with(" AD")
+                    || !text.get(..4).is_some_and(|year| year != "0000" && year.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return Err(error());
+                }
+                text.truncate(text.len() - 3);
+            }
             for (index, name, target, domain) in &self.numbers {
                 let error = || {
                     format!(

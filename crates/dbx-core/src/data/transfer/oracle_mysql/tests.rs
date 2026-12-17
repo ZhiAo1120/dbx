@@ -43,6 +43,34 @@ fn bounded_numbers_and_exact_page_values() {
 }
 
 #[test]
+fn temporal_defaults_and_incompatible_definitions() {
+    for n in 0..=6 {
+        assert_eq!(mapped_type(&format!("TIMESTAMP({n})")).unwrap(), Some(format!("DATETIME({n})")));
+    }
+    for (kind, default) in [
+        ("TIMESTAMP(7)", None),
+        ("TIMESTAMP(6) WITH TIME ZONE", None),
+        ("DATE", Some("SYSDATE+1")),
+        ("VARCHAR2(8)", Some("SYSDATE")),
+        ("DATE", Some("'SYSDATE'")),
+        ("NUMBER(4,2)", Some("1.234")),
+    ] {
+        assert!(validate_schema(&[column("c", kind, default)]).is_err());
+    }
+    let mut c = column("d", "DATE", Some("''"));
+    c.is_nullable = false;
+    assert!(validate_schema(&[c]).unwrap_err().contains("NOT NULL"));
+    let date = projection(&[column("d", "DATE", None)], &["d".into()], &[column("d", "datetime", None)]).unwrap();
+    for v in ["0000-01-01 12:00:00 AD", "2000-01-01 12:00:00 BC"] {
+        assert!(date.normalize(&mut [vec![json!(v)]], 0).is_err());
+    }
+}
+
+fn validate_schema(columns: &[db::ColumnInfo]) -> Result<(), String> {
+    validate_schema_with_defaults(columns, &HashMap::new())
+}
+
+#[test]
 fn number_target_uses_actual_integer_ranges() {
     for (kind, last, beyond) in [
         ("TINYINT", "-128", "-129"),
@@ -58,6 +86,28 @@ fn number_target_uses_actual_integer_ranges() {
     let unsigned = NumberTarget::parse("DECIMAL(5,2) UNSIGNED").unwrap();
     assert!(unsigned.literal("-0.01").is_none());
     assert_eq!(unsigned.literal("1.20").as_deref(), Some("1.2"));
+}
+
+#[test]
+fn character_dates_follow_source_format() {
+    let (sql, n) = date_default("YYYY/MM/DD HH24:MI:SS", &[]).unwrap();
+    assert_eq!(n, 19);
+    assert!(sql.contains("%Y/%m/%d %H:%i:%s"));
+    let (sql, n) = date_default("DD-MON-YY", &["Mon"; 12]).unwrap();
+    assert!(sql.contains("ELT(MONTH(CURRENT_DATE),"));
+    assert_eq!(n, 9);
+    assert!(date_default("DD-MON-YY", &[]).is_err());
+    assert!(date_default("YYYY;SELECT", &[]).is_err());
+}
+
+#[test]
+fn early_dates_and_character_defaults() {
+    let date = projection(&[column("d", "DATE", None)], &["d".into()], &[column("d", "datetime", None)]).unwrap();
+    let mut rows = vec![vec![json!("0001-01-01 12:34:56 AD")]];
+    date.normalize(&mut rows, 0).unwrap();
+    assert_eq!(rows[0][0], "0001-01-01 12:34:56");
+    assert_eq!(default_clause(&column("v", "VARCHAR2(1)", Some("0")), "VARCHAR(1)").unwrap().unwrap(), "DEFAULT '0'");
+    assert!(default_clause(&column("v", "VARCHAR2(31)", Some("sys_guid()")), "VARCHAR(31)").is_err());
 }
 
 // Only session-local temporary tables in a disposable utf8mb4 MySQL 8 database.
@@ -97,4 +147,48 @@ async fn mysql_round_trip() {
             .unwrap(),
         Some(2)
     );
+    let cols = vec![
+        column("N", "NUMBER", None),
+        column("D", "DATE", Some("SYSDATE")),
+        column("T", "TIMESTAMP(6)", Some("SYSTIMESTAMP")),
+        column("S", "VARCHAR2(20 CHAR)", Some("'SYSDATE'")),
+        column("E", "DATE", Some("''")),
+        column("Z", "DATE", Some("NULL")),
+    ];
+    let create = ddl(&cols, "dbx_values");
+    conn.query_drop(&create).await.unwrap();
+    let names: Vec<_> = cols[..3].iter().map(|c| c.name.clone()).collect();
+    let target = [column("N", "decimal(65,30)", None), column("D", "datetime", None), column("T", "datetime(6)", None)];
+    let plan = projection(&cols[..3], &names, &target).unwrap();
+    let mut rows = vec![vec![
+        json!("123456789012345.12345678901234567890123"),
+        json!("2025-02-03 14:15:16 AD"),
+        json!("2025-02-03 14:15:16.123456 AD"),
+    ]];
+    plan.normalize(&mut rows, 0).unwrap();
+    let types: Vec<_> = cols[..3].iter().map(|c| Some(c.data_type.clone())).collect();
+    conn.query_drop(generate_insert_typed(&names, &types, &rows, "dbx_values", "", &DatabaseType::Mysql, None))
+        .await
+        .unwrap();
+    let result: Option<String> = conn
+        .query_first("SELECT CONCAT(N,'|',D,'|',T,'|',S,'|',E IS NULL,'|',Z IS NULL) FROM dbx_values")
+        .await
+        .unwrap();
+    assert_eq!(
+        result.unwrap(),
+        "123456789012345.123456789012345678901230000000|2025-02-03 14:15:16|2025-02-03 14:15:16.123456|SYSDATE|1|1"
+    );
+    conn.query_drop("INSERT INTO dbx_values () VALUES ()").await.unwrap();
+    assert_eq!(
+        conn.query_first::<u8, _>("SELECT D IS NOT NULL AND T IS NOT NULL FROM dbx_values WHERE N IS NULL")
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    let (date, _) = date_default("YYYY-MM-DD", &[]).unwrap();
+    conn.query_drop(format!("CREATE TEMPORARY TABLE dates (v VARCHAR(10) {date})")).await.unwrap();
+    conn.query_drop("INSERT INTO dates VALUES ()").await.unwrap();
+    let (actual, expected): (String, String) =
+        conn.query_first("SELECT v, CAST(CURRENT_DATE AS CHAR) FROM dates").await.unwrap().unwrap();
+    assert_eq!(actual, expected);
 }

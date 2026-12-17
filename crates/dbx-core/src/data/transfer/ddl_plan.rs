@@ -60,9 +60,6 @@ pub(super) async fn prepare_table_ddl(
             request.strip_not_null,
         );
     }
-    if oracle_mysql::is_pair(source_db_type, target_db_type) {
-        oracle_mysql::validate_schema(columns).map_err(|e| format!("Table '{table}': {e}"))?;
-    }
     let source_columns = if request.has_package_selection() {
         Some(serde_json::to_value(columns).map_err(|error| error.to_string())?)
     } else {
@@ -71,7 +68,6 @@ pub(super) async fn prepare_table_ddl(
     let rebuild = request.drop_target_before_create;
     // Every column reference below (CREATE TABLE, keys) uses the target-side names.
     let target_columns = request.target_columns(columns);
-    let columns = target_columns.as_slice();
 
     let foreign_keys = if let Some(foreign_keys) = known_foreign_keys.get(table) {
         foreign_keys.clone()
@@ -109,6 +105,15 @@ pub(super) async fn prepare_table_ddl(
     } else {
         Vec::new()
     };
+
+    let oracle_mysql_plan = if oracle_mysql::is_pair(source_db_type, target_db_type) {
+        oracle_mysql::plan(state, source_pool_key, &target_columns)
+            .await
+            .map_err(|e| format!("Table '{table}': {e}"))?
+    } else {
+        Default::default()
+    };
+    let columns = target_columns.as_slice();
 
     let (source_driver_profile, target_driver_profile) = {
         let configs = state.configs.read().await;
@@ -322,6 +327,7 @@ pub(super) async fn prepare_table_ddl(
             request.target_catalog.as_deref(),
             request.quote_target_column_names,
             effective_strip_not_null,
+            &oracle_mysql_plan,
         )
     };
 
