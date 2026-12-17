@@ -219,12 +219,102 @@ pub(super) async fn plan(
     let PoolKind::Agent(client) = ensure_transfer_statement_pool(state, source_pool).await? else {
         return Err("Oracle constraint and index metadata unavailable".into());
     };
-    let indexes: Vec<db::IndexInfo> =
-        client.lock().await.list_indexes(&request.source_database, &request.source_schema, table, None).await?;
-    let (definitions, _) = index_definitions(request, columns, &indexes, foreign_keys)?;
+    let (indexes, constraints): (Vec<db::IndexInfo>, Vec<db::ConstraintInfo>) = {
+        let mut client = client.lock().await;
+        let (database, schema) = (&request.source_database, &request.source_schema);
+        (
+            client.list_indexes(database, schema, table, None).await?,
+            client.list_constraints(database, schema, table, None).await?,
+        )
+    };
+    let (mut definitions, _) = index_definitions(request, columns, &indexes, foreign_keys)?;
+    for constraint in &constraints {
+        if let Some(check) = check_definition(constraint, columns, request.target_column_name_case)? {
+            definitions.push(check);
+        }
+    }
     validate_schema_with_defaults(columns, &defaults)?;
     Ok(Plan { constraints: definitions, defaults })
 }
+// Oracle reports named NOT NULL constraints alongside business checks. Only
+// render verified column references and literals, never the source SQL text.
+fn check_definition(
+    check: &db::ConstraintInfo,
+    columns: &[db::ColumnInfo],
+    case: TransferColumnNameCase,
+) -> Result<Option<String>, String> {
+    use sqlparser::{
+        ast::{Expr, Value as SqlValue},
+        dialect::OracleDialect,
+        parser::Parser,
+        tokenizer::Token,
+    };
+
+    if !check.constraint_type.eq_ignore_ascii_case("CHECK") || check.enabled == Some(false) {
+        return Ok(None);
+    }
+    let unsupported = || format!("Cannot preserve Oracle CHECK '{}' on MySQL", check.name);
+    if check.enabled != Some(true) || check.valid != Some(true) || check.deferrable == Some(true) {
+        return Err(unsupported());
+    }
+    let dialect = OracleDialect {};
+    let mut parser = Parser::new(&dialect).try_with_sql(&check.definition).map_err(|_| unsupported())?;
+    let expr = parser.parse_expr().map_err(|_| unsupported())?;
+    if parser.peek_token().token != Token::EOF {
+        return Err(unsupported());
+    }
+    fn render(expr: &Expr, columns: &[db::ColumnInfo], case: TransferColumnNameCase) -> Option<String> {
+        use sqlparser::ast::{BinaryOperator as Op, UnaryOperator};
+        let sql = |e: &Expr| render(e, columns, case);
+        Some(match expr {
+            Expr::Identifier(id) => {
+                let name = if id.quote_style.is_some() { id.value.clone() } else { id.value.to_ascii_uppercase() };
+                let target = case.apply(&name);
+                columns.iter().find(|c| c.name == target)?;
+                quote_identifier(&target, &DatabaseType::Mysql)
+            }
+            Expr::Value(v) => match &v.value {
+                SqlValue::SingleQuotedString(text) if !text.is_empty() && !text.contains(['\\', '\0']) => {
+                    quote_string_literal(text)
+                }
+                SqlValue::Number(n, false) => exact_decimal_literal(n, 65, 30)?,
+                _ => return None,
+            },
+            Expr::IsNotNull(e) => format!("{} IS NOT NULL", sql(e)?),
+            Expr::IsNull(e) => format!("{} IS NULL", sql(e)?),
+            Expr::Nested(e) => format!("({})", sql(e)?),
+            Expr::InList { expr, list, negated } if !list.is_empty() => {
+                let items = list.iter().map(sql).collect::<Option<Vec<_>>>()?;
+                format!("{} {}IN ({})", sql(expr)?, if *negated { "NOT " } else { "" }, items.join(", "))
+            }
+            Expr::Between { expr, negated, low, high } => {
+                format!("{} {}BETWEEN {} AND {}", sql(expr)?, if *negated { "NOT " } else { "" }, sql(low)?, sql(high)?)
+            }
+            Expr::BinaryOp { left, op, right }
+                if matches!(op, Op::And | Op::Or | Op::Eq | Op::NotEq | Op::Gt | Op::GtEq | Op::Lt | Op::LtEq) =>
+            {
+                format!("({} {op} {})", sql(left)?, sql(right)?)
+            }
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr } if matches!(expr.as_ref(), Expr::Value(_)) => {
+                format!("-{}", sql(expr)?)
+            }
+            _ => return None,
+        })
+    }
+    let condition = render(&expr, columns, case).ok_or_else(unsupported)?;
+    if let Expr::IsNotNull(e) = &expr {
+        let key = render(e, columns, case).ok_or_else(unsupported)?;
+        if columns
+            .iter()
+            .any(|c| (!c.is_nullable || c.is_primary_key) && quote_identifier(&c.name, &DatabaseType::Mysql) == key)
+        {
+            return Ok(None);
+        }
+    }
+    let name = quote_identifier(&check.name, &DatabaseType::Mysql);
+    Ok(Some(format!("CONSTRAINT {name} CHECK ({condition}) ENFORCED")))
+}
+
 pub(super) fn index_definitions(
     request: &TransferRequest,
     columns: &mut [db::ColumnInfo],

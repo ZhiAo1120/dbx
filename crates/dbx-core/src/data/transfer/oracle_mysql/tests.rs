@@ -123,6 +123,40 @@ fn blob_projection_checks_the_target_capacity() {
     plan.normalize(&mut row, 0).unwrap();
     assert_eq!(map_column_type("BLOB", &DatabaseType::Oracle, &DatabaseType::Mysql), "LONGBLOB");
 }
+fn check(expr: &str) -> db::ConstraintInfo {
+    serde_json::from_value(
+        json!({"name":"CK_CODE","constraint_type":"CHECK","definition":expr,"enabled":true,"valid":true}),
+    )
+    .unwrap()
+}
+
+#[test]
+fn oracle_checks_resolve_columns_without_copying_sql() {
+    let mut cols = [column("code", "VARCHAR2(5)", None)];
+    cols[0].is_nullable = false;
+    let lower = TransferColumnNameCase::Lower;
+    assert_eq!(check_definition(&check(r#""CODE" IS NOT NULL"#), &cols, lower).unwrap(), None);
+    assert_eq!(
+        check_definition(&check("CODE IN ('01','02')"), &cols, lower).unwrap().unwrap(),
+        "CONSTRAINT `CK_CODE` CHECK (`code` IN ('01', '02')) ENFORCED"
+    );
+    for expr in [
+        "MISSING IN ('01')",
+        "CODE IN (sysdate)",
+        "CODE IN ('')",
+        "CODE IN ('01'); SELECT 1",
+        "CODE IN (SELECT value FROM other)",
+    ] {
+        assert!(check_definition(&check(expr), &cols, lower).is_err(), "{expr}");
+    }
+    let numeric = [column("amount", "NUMBER(12,2)", None)];
+    let predicate =
+        check_definition(&check("amount IS NULL OR amount BETWEEN -10.5 AND 20"), &numeric, lower).unwrap().unwrap();
+    assert!(predicate.contains("`amount` IS NULL OR `amount` BETWEEN -10.5 AND 20"));
+    let mut disabled = check("CODE IN ('01')");
+    disabled.enabled = Some(false);
+    assert_eq!(check_definition(&disabled, &cols, lower).unwrap(), None);
+}
 
 // Only session-local temporary tables in a disposable utf8mb4 MySQL 8 database.
 #[tokio::test]
@@ -216,4 +250,34 @@ async fn mysql_round_trip() {
     let checked: Option<String> =
         conn.query_first("SELECT CONCAT(Y,'|',OCTET_LENGTH(B),'|',F,'|',LENGTH(G)) FROM dbx_extra").await.unwrap();
     assert_eq!(checked.as_deref(), Some("0001-01-01 12:34:56|100000|0|32"));
+    let codes = [column("category", "VARCHAR2(5)", None), column("variant", "VARCHAR2(1)", Some("'0'"))];
+    let mut flag = check("VARIANT IN ('0', '1')");
+    flag.name = "CK_FLAG".into();
+    let checks = [check("CATEGORY IN ('01', '02', '03', '04')"), flag]
+        .iter()
+        .map(|c| check_definition(c, &codes, TransferColumnNameCase::Lower).unwrap().unwrap())
+        .collect::<Vec<_>>();
+    let create = generate_create_table_ddl_with_source_profile(
+        &codes,
+        "dbx_checks",
+        "",
+        "",
+        &DatabaseType::Mysql,
+        &DatabaseType::Oracle,
+        None,
+        None,
+        None,
+        true,
+        false,
+        &Plan { constraints: checks, ..Default::default() },
+    )
+    .replacen("CREATE TABLE IF NOT EXISTS", "CREATE TEMPORARY TABLE", 1);
+    conn.query_drop(create).await.unwrap();
+    conn.query_drop("INSERT INTO dbx_checks VALUES ('01','0'),('02','1'),('03','0'),('04','1'),(NULL,DEFAULT)")
+        .await
+        .unwrap();
+    for (values, name) in [("('1','0')", "CK_CODE"), ("('05','1')", "CK_CODE"), ("('01','2')", "CK_FLAG")] {
+        let err = conn.query_drop(format!("INSERT INTO dbx_checks VALUES {values}")).await.unwrap_err();
+        assert!(matches!(&err, mysql_async::Error::Server(e) if e.code == 3819 && e.message.contains(name)), "{err}");
+    }
 }
