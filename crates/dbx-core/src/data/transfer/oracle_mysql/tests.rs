@@ -110,6 +110,20 @@ fn early_dates_and_character_defaults() {
     assert!(default_clause(&column("v", "VARCHAR2(31)", Some("sys_guid()")), "VARCHAR(31)").is_err());
 }
 
+#[test]
+fn blob_projection_checks_the_target_capacity() {
+    let cols = [column("b", "BLOB", None)];
+    let targets = [column("b", "LONGBLOB", None)];
+    let names = ["b".to_string()];
+    let plan = projection(&cols, &names, &targets).unwrap();
+    let mut row = vec![vec![json!(format!("0x{}", "ab".repeat(65536)))]];
+    let mut narrow = targets.clone();
+    narrow[0].data_type = "blob".into();
+    assert!(projection(&cols, &names, &narrow).unwrap().normalize(&mut row.clone(), 0).is_err());
+    plan.normalize(&mut row, 0).unwrap();
+    assert_eq!(map_column_type("BLOB", &DatabaseType::Oracle, &DatabaseType::Mysql), "LONGBLOB");
+}
+
 // Only session-local temporary tables in a disposable utf8mb4 MySQL 8 database.
 #[tokio::test]
 #[ignore = "requires DBX_LIVE_ORACLE_MYSQL_URL"]
@@ -191,4 +205,15 @@ async fn mysql_round_trip() {
     let (actual, expected): (String, String) =
         conn.query_first("SELECT v, CAST(CURRENT_DATE AS CHAR) FROM dates").await.unwrap().unwrap();
     assert_eq!(actual, expected);
+    let extra = [
+        column("Y", "DATE", None),
+        column("B", "BLOB", None),
+        column("F", "VARCHAR2(1)", Some("0")),
+        column("G", "VARCHAR2(32)", Some("sys_guid()")),
+    ];
+    conn.query_drop(ddl(&extra, "dbx_extra")).await.unwrap();
+    conn.query_drop("INSERT INTO dbx_extra(Y,B) VALUES ('0001-01-01 12:34:56',REPEAT(0xab,100000))").await.unwrap();
+    let checked: Option<String> =
+        conn.query_first("SELECT CONCAT(Y,'|',OCTET_LENGTH(B),'|',F,'|',LENGTH(G)) FROM dbx_extra").await.unwrap();
+    assert_eq!(checked.as_deref(), Some("0001-01-01 12:34:56|100000|0|32"));
 }
