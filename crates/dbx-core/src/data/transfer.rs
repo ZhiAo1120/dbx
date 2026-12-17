@@ -5799,10 +5799,17 @@ fn generate_create_table_ddl_with_source_profile(
 
     // ClickHouse: PRIMARY KEY must be a prefix of ORDER BY; skip inline PK
     // and encode it in the ENGINE clause below instead.
-    if !pks.is_empty() && !matches!(target_db, DatabaseType::ClickHouse) {
+    if !pks.is_empty()
+        && !matches!(target_db, DatabaseType::ClickHouse)
+        && !plan.constraints.iter().any(|s| s.starts_with("PRIMARY KEY ("))
+    {
         ddl.push_str(&format!(",\n  PRIMARY KEY ({})", pks.join(", ")));
     }
 
+    for definition in &plan.constraints {
+        ddl.push_str(",\n  ");
+        ddl.push_str(definition);
+    }
     ddl.push_str("\n)");
 
     if is_mysql_family {

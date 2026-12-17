@@ -67,7 +67,7 @@ pub(super) async fn prepare_table_ddl(
     };
     let rebuild = request.drop_target_before_create;
     // Every column reference below (CREATE TABLE, keys) uses the target-side names.
-    let target_columns = request.target_columns(columns);
+    let mut target_columns = request.target_columns(columns);
 
     let foreign_keys = if let Some(foreign_keys) = known_foreign_keys.get(table) {
         foreign_keys.clone()
@@ -107,7 +107,7 @@ pub(super) async fn prepare_table_ddl(
     };
 
     let oracle_mysql_plan = if oracle_mysql::is_pair(source_db_type, target_db_type) {
-        oracle_mysql::plan(state, source_pool_key, &target_columns)
+        oracle_mysql::plan(state, request, source_pool_key, table, &mut target_columns, &foreign_keys)
             .await
             .map_err(|e| format!("Table '{table}': {e}"))?
     } else {
@@ -406,6 +406,60 @@ mod tests {
             },
             db::ColumnInfo { name: "parent_id".into(), data_type: "INTEGER".into(), ..Default::default() },
         ]
+    }
+
+    #[test]
+    fn oracle_mysql_shared_plan_preserves_defaults_and_rejects_lossy_ddl() {
+        let request = request(false);
+        let mut columns: Vec<_> = [
+            ("N", "NUMBER", None),
+            ("D", "DATE", Some("SYSDATE")),
+            ("T", "TIMESTAMP(6)", Some("SYSTIMESTAMP")),
+            ("S", "VARCHAR2(20 CHAR)", Some("'SYSDATE'")),
+            ("E", "DATE", Some("''")),
+            ("Z", "DATE", Some("NULL")),
+        ]
+        .into_iter()
+        .map(|(name, kind, default)| db::ColumnInfo {
+            name: name.into(),
+            data_type: kind.into(),
+            column_default: default.map(str::to_owned),
+            is_nullable: name != "D",
+            ..Default::default()
+        })
+        .collect();
+        let indexes = [serde_json::from_value(json!({
+           "name":"BY_NAME", "columns":["S"], "is_unique":true, "is_primary":false,"key_directions":["DESC"]
+        }))
+        .unwrap()];
+        let (definitions, _) = oracle_mysql::index_definitions(&request, &mut columns, &indexes, &[]).unwrap();
+        oracle_mysql::default_clause(&columns[1], "DATETIME").unwrap();
+        let ddl = generate_create_table_ddl_with_source_profile(
+            &columns,
+            "items",
+            "main",
+            "main",
+            &DatabaseType::Mysql,
+            &DatabaseType::Oracle,
+            None,
+            None,
+            None,
+            true,
+            false,
+            &oracle_mysql::Plan { constraints: definitions, ..Default::default() },
+        );
+        for clause in [
+            "UNIQUE KEY `BY_NAME` (`S` DESC)",
+            "DECIMAL(65,30)",
+            "DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL",
+            "DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6)",
+            "VARCHAR(20) DEFAULT 'SYSDATE'",
+        ] {
+            assert!(ddl.contains(clause), "{}", ddl);
+        }
+        assert_eq!(ddl.matches("DEFAULT NULL").count(), 2);
+        columns[1].column_default = Some("SYSDATE + 1".into());
+        assert!(oracle_mysql::default_clause(&columns[1], "DATETIME").is_err());
     }
 
     #[tokio::test]
